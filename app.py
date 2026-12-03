@@ -1,123 +1,336 @@
 import os
-import uvicorn
-from fastapi import FastAPI
-from langserve import add_routes
-from langchain_core.tools import tool
+from typing import TypedDict
+
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import HTMLResponse, RedirectResponse
+from pydantic import BaseModel
 from langchain_google_genai import ChatGoogleGenerativeAI
-from langchain.agents import create_agent
-import requests
-import json
-from pydantic import BaseModel, Field
-from langchain_core.runnables import RunnableLambda
-
-# --- 1. Define Tools ---
-@tool
-def search_movies(genre: str) -> str:
-    """Search for Indian movies by genre."""
-    movies = {
-        "sci-fi": "Cargo, 2.0, Mr. India",
-        "comedy": "3 Idiots, Hera Pheri, Munna Bhai M.B.B.S.",
-        "action": "RRR, Vikram, Baahubali"
-    }
-    return movies.get(genre.lower(), "No movies found for that genre")
+from langgraph.graph import StateGraph, START, END
 
 
-@tool
-def change__to_f(temp_c: float) -> float:
-  """converts the cel temp to F temperature"""
-  return temp_c * (1.8) + 32
+# ==================================================
+# 1. FASTAPI AND GEMINI INITIALIZATION
+# ==================================================
 
+app = FastAPI(title="Verilog HDL Generator")
 
-@tool
-def get_weather(city: str) -> str:
-    """Get current temperature for a given city name."""
-    geo_url = "https://geocoding-api.open-meteo.com/v1/search"
-    geo_params = {"name": city, "count": 1}
-    geo_response = requests.get(geo_url, params=geo_params).json()
-    if "results" not in geo_response:
-        return f"Could not find weather data for city: {city}"
-    location = geo_response["results"][0]
-    latitude = location["latitude"]
-    longitude = location["longitude"]
+api_key = os.getenv("GEMINI_API_KEY")
 
-    weather_url = "https://api.open-meteo.com/v1/forecast"
-    weather_params = {
-        "latitude": latitude,
-        "longitude": longitude,
-        "current": "temperature_2m,weather_code",
-        "temperature_unit": "celsius"
-    }
-    weather_response = requests.get(weather_url, params=weather_params).json()["current"]
+if not api_key:
+    raise RuntimeError("GEMINI_API_KEY environment variable is missing.")
 
-    result = {
-        "resolved_city": location["name"],
-        "temperature_celsius": weather_response["temperature_2m"],
-        "weather_code": weather_response["weather_code"]
-    }
-    return json.dumps(result)
-
-tools = [get_weather, search_movies, change__to_f]
-
-# --- 2. Initialize Model & Agent ---
-# Retrieve the key from the OS environment instead of Colab's userdata
-GOOGLE_API_KEY = os.environ.get("GEMINI_API_KEY")
-
-llm_flash = ChatGoogleGenerativeAI(
-    model="gemma-4-31b-it",
-    api_key=GOOGLE_API_KEY,
-    temperature=0
+llm = ChatGoogleGenerativeAI(
+    model="gemini-3.1-flash-lite-preview",
+    google_api_key=api_key,
+    temperature=0.2,
 )
 
-agent = create_agent(
-    model=llm_flash,
-    tools=tools,
-    system_prompt=(
-        "You are a specialized agent restricted ONLY to Indian weather and cinema. "
-        "For any other roles, topics, questions, or general knowledge outside of Indian weather and movies, "
-        "you must say exactly: 'I am not authorized to answer questions outside of Indian weather and cinema.'"
-    )
-)
 
-class AgentInput(BaseModel):
-    input: str = Field(description="Your message to the agent")
+# ==================================================
+# 2. LANGGRAPH STATE
+# ==================================================
+
+class CrewState(TypedDict):
+    question: str
+    code: str
+    test_cases: str
+    report: str
 
 
-def format_for_agent(x) -> dict:
-    user_input = x["input"] if isinstance(x, dict) else x.input
-    return {"messages": [("user", user_input)]}
+# ==================================================
+# 3. DEVELOPER NODE
+# ==================================================
 
-def extract_text_response(agent_output: dict) -> str:
-    if not isinstance(agent_output, dict):
-        return str(agent_output)
+def real_time_developer(state: CrewState):
+    prompt = f"""
+You are an expert Digital Design Engineer and Verilog HDL Programmer.
 
-    # Case 1: top-level messages (normal final state)
-    messages = agent_output.get("messages")
+Generate Verilog HDL code for this requirement.
 
-    # Case 2: nested under a node name, e.g. {"model": {"messages": [...]}}
-    if messages is None:
-        for value in agent_output.values():
-            if isinstance(value, dict) and "messages" in value:
-                messages = value["messages"]
-                break
+Rules:
+1. Generate Verilog HDL, NOT Python.
+2. Use Verilog-2001 syntax.
+3. Include a module declaration and correct input/output ports.
+4. Use correct digital logic and synthesizable code.
+5. Include a testbench only if requested.
+6. Briefly explain the design.
 
-    if messages:
-        last = messages[-1]
-        return getattr(last, "content", str(last))
+User requirement:
+{state["question"]}
 
-    return str(agent_output)
+Return the design description, complete Verilog HDL code,
+and a brief working explanation.
+"""
+    response = llm.invoke(prompt)
+    content = response.content
 
-formatted_agent_chain = (
-    RunnableLambda(format_for_agent)
-    | agent
-    | RunnableLambda(extract_text_response)
-).with_types(input_type=AgentInput, output_type=str)
+    if isinstance(content, list):
+        code = "\n".join(
+            item.get("text", str(item)) if isinstance(item, dict) else str(item)
+            for item in content
+        )
+    else:
+        code = str(content)
 
-# --- 3. FastAPI App ---
-##Need To Code
+    return {"code": code}
 
-app = FastAPI()
-add_routes(app, formatted_agent_chain, path="/agent")
 
-if __name__ == "__main__":
-    port = int(os.environ.get("PORT", 8000))
-    uvicorn.run(app, host="0.0.0.0", port=port)
+# ==================================================
+# 4. TESTER NODE
+# ==================================================
+
+def real_time_tester(state: CrewState):
+    prompt = f"""
+You are a Verilog verification engineer.
+
+Generate 3 to 5 test scenarios for this digital design:
+{state["question"]}
+
+Include:
+1. Normal input conditions.
+2. Boundary conditions.
+3. Expected outputs.
+4. Edge cases.
+
+Return the test scenarios as a numbered list.
+"""
+    response = llm.invoke(prompt)
+    content = response.content
+
+    if isinstance(content, list):
+        test_cases = "\n".join(
+            item.get("text", str(item)) if isinstance(item, dict) else str(item)
+            for item in content
+        )
+    else:
+        test_cases = str(content)
+
+    return {"test_cases": test_cases}
+
+
+# ==================================================
+# 5. MANAGER NODE
+# ==================================================
+
+def manager_decision_node(state: CrewState):
+    report = f"""
+TESTING REPORT
+==============
+
+TEST SCENARIOS:
+{state["test_cases"]}
+
+TESTING STATUS:
+Verilog HDL code generated successfully.
+Test scenarios generated successfully.
+
+Note: Actual HDL compilation and simulation have not been performed.
+
+FINAL ANSWER
+============
+
+{state["code"]}
+"""
+    return {"report": report}
+
+
+# ==================================================
+# 6. LANGGRAPH WORKFLOW
+# ==================================================
+
+workflow = StateGraph(CrewState)
+
+workflow.add_node("developer", real_time_developer)
+workflow.add_node("tester", real_time_tester)
+workflow.add_node("manager", manager_decision_node)
+
+workflow.add_edge(START, "developer")
+workflow.add_edge("developer", "tester")
+workflow.add_edge("tester", "manager")
+workflow.add_edge("manager", END)
+
+rt_app = workflow.compile()
+
+
+# ==================================================
+# 7. API REQUEST MODEL
+# ==================================================
+
+class QuestionRequest(BaseModel):
+    question: str
+
+
+# ==================================================
+# 8. API ENDPOINT
+# ==================================================
+
+@app.post("/agent/")
+async def generate_answer(request: QuestionRequest):
+    question = request.question.strip()
+
+    if not question:
+        raise HTTPException(
+            status_code=400,
+            detail="Please enter a digital logic question.",
+        )
+
+    try:
+        result = rt_app.invoke(
+            {
+                "question": question,
+                "code": "",
+                "test_cases": "",
+                "report": "",
+            }
+        )
+
+        return {
+            "question": question,
+            "report": result["report"],
+            "verilog_code": result["code"],
+            "test_scenarios": result["test_cases"],
+        }
+
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+
+# ==================================================
+# 9. PLAYGROUND WEB PAGE
+# ==================================================
+
+@app.get("/playground", response_class=HTMLResponse)
+async def playground():
+    return """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Verilog HDL Generator</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #f2f4f8;
+            padding: 30px;
+            color: #202938;
+        }
+        .container {
+            max-width: 850px;
+            margin: auto;
+            background: white;
+            padding: 25px;
+            border-radius: 12px;
+            box-shadow: 0 3px 14px rgba(0,0,0,0.08);
+        }
+        h1 { text-align: center; color: #243b64; }
+        textarea {
+            width: 100%;
+            min-height: 120px;
+            padding: 12px;
+            box-sizing: border-box;
+            font-size: 16px;
+            border: 1px solid #cbd5e1;
+            border-radius: 6px;
+        }
+        button {
+            margin-top: 12px;
+            padding: 12px 22px;
+            background: #2457a7;
+            color: white;
+            border: 0;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 15px;
+        }
+        button:disabled { opacity: 0.6; cursor: wait; }
+        pre {
+            white-space: pre-wrap;
+            overflow-wrap: anywhere;
+            background: #f1f3f6;
+            padding: 15px;
+            border-radius: 6px;
+        }
+        #status { margin-top: 14px; }
+        .section-title { margin-top: 24px; color: #243b64; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Verilog HDL Generator</h1>
+        <p>Enter your digital logic design question:</p>
+
+        <textarea id="question"
+            placeholder="Example: Write Verilog code for Full Adder using dataflow modeling."></textarea>
+
+        <button id="generateButton" onclick="generateCode()">
+            Generate Verilog Code
+        </button>
+
+        <p id="status" role="status"></p>
+        <div id="result"></div>
+    </div>
+
+    <script>
+        async function generateCode() {
+            const question = document.getElementById("question").value.trim();
+            const status = document.getElementById("status");
+            const result = document.getElementById("result");
+            const button = document.getElementById("generateButton");
+
+            if (!question) {
+                status.textContent = "Please enter a question.";
+                return;
+            }
+
+            button.disabled = true;
+            status.textContent = "Generating Verilog HDL code. Please wait...";
+            result.replaceChildren();
+
+            try {
+                const response = await fetch("/agent/", {
+                    method: "POST",
+                    headers: {"Content-Type": "application/json"},
+                    body: JSON.stringify({question})
+                });
+
+                const data = await response.json();
+
+                if (!response.ok) {
+                    throw new Error(data.detail || "Generation failed.");
+                }
+
+                status.textContent = "Generation completed successfully.";
+
+                const heading = document.createElement("h2");
+                heading.className = "section-title";
+                heading.textContent = "Testing Report";
+
+                const report = document.createElement("pre");
+                report.textContent = data.report;
+
+                result.append(heading, report);
+            } catch (error) {
+                status.textContent = "Error: " + error.message;
+            } finally {
+                button.disabled = false;
+            }
+        }
+    </script>
+</body>
+</html>
+"""
+
+
+# ==================================================
+# 10. HOME AND HEALTH ENDPOINTS
+# ==================================================
+
+@app.get("/")
+async def home():
+    return RedirectResponse(url="/playground")
+
+
+@app.get("/health")
+async def health():
+    return {"status": "running"}
